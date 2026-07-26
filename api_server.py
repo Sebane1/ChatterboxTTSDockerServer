@@ -4,6 +4,11 @@ import uuid
 import tempfile
 import torchaudio as ta
 import torch
+import time
+import asyncio
+import gc
+import threading
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import FileResponse
 import uvicorn
@@ -55,26 +60,83 @@ def load_language_pack(repo_id, device):
     print(f"[API Server] Loading model from {pack_dir} with T3={t3_model}...")
     return ChatterboxMultilingualTTS.from_local(Path(pack_dir), device, t3_model=t3_model)
 
-print(f"[API Server] Initializing on {device}...")
-models = {}
-try:
-    print("[API Server] Loading English model...")
-    models["en"] = ChatterboxTTS.from_pretrained(device=device)
-    
-    print("[API Server] Loading Chinese model...")
-    models["zh"] = load_language_pack("ResembleAI/Chatterbox-Multilingual-zh-cmn", device)
-    
-    print("[API Server] Loading Spanish model...")
-    models["es"] = load_language_pack("ResembleAI/Chatterbox-Multilingual-es-mx-latam", device)
-    
-    print("[API Server] Loading fallback Multilingual model...")
-    models["default"] = ChatterboxMultilingualTTS.from_pretrained(device=device)
-    print("[API Server] All models loaded successfully!")
-except Exception as e:
-    print(f"[API Server] Error loading models: {e}")
-    raise
+class ModelManager:
+    def __init__(self, device):
+        self.device = device
+        self.models = {}
+        self.last_used = {}
+        self.lock = threading.Lock()
+        self.timeout = 600 # 10 minutes
 
-app = FastAPI()
+    def load_base_models(self):
+        with self.lock:
+            try:
+                print("[API Server] Loading English model (Permanent)...")
+                self.models["en"] = ChatterboxTTS.from_pretrained(device=self.device)
+                self.last_used["en"] = time.time()
+                print("[API Server] English model loaded successfully!")
+            except Exception as e:
+                print(f"[API Server] Error loading English model: {e}")
+                raise
+
+    def get_model(self, lang_id):
+        with self.lock:
+            mapped_id = lang_id
+            if lang_id not in ["en", "zh", "es"]:
+                mapped_id = "default"
+                
+            if mapped_id not in self.models:
+                print(f"[API Server] Model for '{mapped_id}' not loaded. Loading now...")
+                try:
+                    if mapped_id == "zh":
+                        self.models["zh"] = load_language_pack("ResembleAI/Chatterbox-Multilingual-zh-cmn", self.device)
+                    elif mapped_id == "es":
+                        self.models["es"] = load_language_pack("ResembleAI/Chatterbox-Multilingual-es-mx-latam", self.device)
+                    else:
+                        print("[API Server] Loading fallback Multilingual model...")
+                        self.models["default"] = ChatterboxMultilingualTTS.from_pretrained(device=self.device)
+                except Exception as e:
+                    print(f"[API Server] Error loading model {mapped_id}: {e}")
+                    raise
+            
+            self.last_used[mapped_id] = time.time()
+            return self.models[mapped_id]
+
+    async def cleanup_loop(self):
+        while True:
+            await asyncio.sleep(60) # Check every minute
+            now = time.time()
+            models_to_unload = []
+            
+            with self.lock:
+                for loaded_id, last_time in self.last_used.items():
+                    if loaded_id == "en":
+                        continue # Never unload English
+                    if now - last_time > self.timeout:
+                        models_to_unload.append(loaded_id)
+                
+                for loaded_id in models_to_unload:
+                    print(f"[API Server] Unloading '{loaded_id}' model due to {self.timeout}s inactivity...")
+                    del self.models[loaded_id]
+                    del self.last_used[loaded_id]
+                    
+            if models_to_unload:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
+
+manager = ModelManager(device)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    manager.load_base_models()
+    cleanup_task = asyncio.create_task(manager.cleanup_loop())
+    yield
+    cleanup_task.cancel()
+
+app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 def health_check():
@@ -110,10 +172,10 @@ async def speech_clone(request: str = Form(...), audio_prompt: UploadFile = File
         print(f"[API Server] Generating audio for text: '{text}' using prompt {audio_prompt.filename} (Lang: {lang_id})")
         # Route to appropriate model
         if lang_id == "en":
-            active_model = models.get("en", models.get("default"))
+            active_model = manager.get_model("en")
             wav = active_model.generate(text, audio_prompt_path=prompt_path)
         else:
-            active_model = models.get(lang_id, models.get("default"))
+            active_model = manager.get_model(lang_id)
             wav = active_model.generate(text, audio_prompt_path=prompt_path, language_id=lang_id)
         
         output_path = os.path.join(temp_dir, f"output_{uuid.uuid4().hex}.wav")
