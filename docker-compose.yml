@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  chatterbox-api:
+    build: .
+    container_name: chatterbox-api
+    ports:
+      - "8308:8308"
+    volumes:
+      - .:/workspace
+      - ./model_cache:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
