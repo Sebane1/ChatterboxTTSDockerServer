@@ -8,9 +8,10 @@ import time
 import asyncio
 import gc
 import threading
+import queue
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 import uvicorn
 from pathlib import Path
 import shutil
@@ -187,6 +188,112 @@ async def speech_clone(request: str = Form(...), audio_prompt: UploadFile = File
         # Cleanup
         if os.path.exists(prompt_path):
             os.remove(prompt_path)
+
+@app.post("/v1/audio/speech/clone/stream")
+async def speech_clone_stream(request: str = Form(...), audio_prompt: UploadFile = File(...)):
+    """Stream raw mono PCM as soon as stable S3Gen audio frames are available.
+
+    The response body is signed 16-bit little-endian PCM at 24 kHz. It has no
+    WAV header so each yielded body block can be forwarded immediately.
+    """
+    try:
+        data = json.loads(request)
+        text = data.get("input", "")
+        lang_id = data.get("language", "en")
+    except Exception as e:
+        return {"error": f"Invalid JSON in 'request' field: {e}"}
+    if not text:
+        return {"error": "Missing 'input' field in request"}
+
+    prompt_path = os.path.join(tempfile.gettempdir(), f"prompt_{uuid.uuid4().hex}.wav")
+    with open(prompt_path, "wb") as f:
+        f.write(await audio_prompt.read())
+
+    chunks = queue.Queue(maxsize=4)
+    sentinel = object()
+    stop_event = threading.Event()
+
+    def enqueue(item):
+        while not stop_event.is_set():
+            try:
+                chunks.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def generate():
+        try:
+            active_model = manager.get_model(lang_id)
+            emitted_samples = 0
+            latest_tokens = None
+            last_decoded_token_count = 0
+
+            def decode_available(tokens, finalize):
+                nonlocal emitted_samples, last_decoded_token_count
+                tokens = tokens[0]
+                tokens = tokens[tokens < 6561]
+                if tokens.numel() == 0:
+                    return
+                mel = active_model.s3gen.flow_inference(
+                    speech_tokens=tokens.unsqueeze(0),
+                    ref_dict=active_model.conds.gen,
+                    finalize=finalize,
+                )
+                waveform, _ = active_model.s3gen.hift_inference(mel)
+                waveform = waveform[0].detach().float().cpu().clamp(-1, 1)
+                if waveform.numel() > emitted_samples:
+                    pcm = (waveform[emitted_samples:] * 32767).to(torch.int16).numpy().astype("<i2", copy=False)
+                    if pcm.size:
+                        if not enqueue(pcm.tobytes()):
+                            raise RuntimeError("Streaming client disconnected")
+                    emitted_samples = waveform.numel()
+                last_decoded_token_count = int(tokens.numel())
+
+            def on_tokens(tokens):
+                nonlocal latest_tokens
+                latest_tokens = tokens.detach()
+                # S3Gen uses 25 Hz speech tokens. Decode in roughly half-second
+                # batches; its causal flow holds back its configured lookahead.
+                if latest_tokens.shape[-1] - last_decoded_token_count >= 12:
+                    decode_available(latest_tokens, finalize=False)
+
+            if lang_id == "en":
+                active_model.generate(text, audio_prompt_path=prompt_path, token_callback=on_tokens)
+            else:
+                active_model.generate(text, language_id=lang_id, audio_prompt_path=prompt_path, token_callback=on_tokens)
+
+            if latest_tokens is not None:
+                decode_available(latest_tokens, finalize=True)
+        except Exception as e:
+            enqueue(("error", str(e)))
+        finally:
+            try:
+                os.remove(prompt_path)
+            except OSError:
+                pass
+            enqueue(sentinel)
+
+    threading.Thread(target=generate, daemon=True).start()
+
+    async def body():
+        try:
+            while True:
+                item = await asyncio.to_thread(chunks.get)
+                if item is sentinel:
+                    break
+                if isinstance(item, tuple) and item[0] == "error":
+                    raise RuntimeError(item[1])
+                yield item
+        finally:
+            stop_event.set()
+
+    return StreamingResponse(body(), media_type="application/octet-stream", headers={
+        "X-Audio-Format": "pcm_s16le",
+        "X-Audio-Sample-Rate": "24000",
+        "X-Audio-Channels": "1",
+        "Cache-Control": "no-store",
+    })
             
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8308)

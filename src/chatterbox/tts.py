@@ -215,6 +215,7 @@ class ChatterboxTTS:
         exaggeration=0.5,
         cfg_weight=0.5,
         temperature=0.8,
+        token_callback=None,
     ):
         if audio_prompt_path:
             self.prepare_conditionals(audio_prompt_path, exaggeration=exaggeration)
@@ -252,7 +253,10 @@ class ChatterboxTTS:
                 repetition_penalty=repetition_penalty,
                 min_p=min_p,
                 top_p=top_p,
+                token_callback=token_callback,
             )
+            if token_callback is not None:
+                return None
             # Extract only the conditional batch.
             speech_tokens = speech_tokens[0]
 

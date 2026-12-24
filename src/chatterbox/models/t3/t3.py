@@ -244,6 +244,7 @@ class T3(nn.Module):
         length_penalty=1.0,
         repetition_penalty=1.2,
         cfg_weight=0.5,
+        token_callback=None,
     ):
         """
         Args:
@@ -361,6 +362,12 @@ class T3(nn.Module):
 
             predicted.append(next_token)
             generated_ids = torch.cat([generated_ids, next_token], dim=1)
+
+            # Optional low-latency hook. The callback receives the generated
+            # speech tokens (excluding the start token) after each decode step.
+            # It is intentionally synchronous so callers can apply backpressure.
+            if token_callback is not None:
+                token_callback(generated_ids[:, 1:])
 
             # Check for EOS token.
             if next_token.view(-1) == self.hp.stop_speech_token:

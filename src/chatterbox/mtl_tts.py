@@ -288,6 +288,7 @@ class ChatterboxMultilingualTTS:
         repetition_penalty=1.2,
         min_p=0.05,
         top_p=1.0,
+        token_callback=None,
     ):
         # Validate language_id
         if language_id and language_id.lower() not in SUPPORTED_LANGUAGES:
@@ -331,7 +332,10 @@ class ChatterboxMultilingualTTS:
                 repetition_penalty=repetition_penalty,
                 min_p=min_p,
                 top_p=top_p,
+                token_callback=token_callback,
             )
+            if token_callback is not None:
+                return None
             # Extract only the conditional batch.
             speech_tokens = speech_tokens[0]
 
